@@ -2,10 +2,13 @@ package com.practice.raft.models;
 
 import com.practice.raft.logs.LogEntry;
 import com.practice.raft.messages.LogRequest;
+import com.practice.raft.messages.LogResponse;
 import com.practice.raft.messages.Message;
 import com.practice.raft.messages.VoteRequest;
 import com.practice.raft.messages.VoteResponse;
 import com.practice.raft.rng.DeterministicRNG;
+import com.practice.raft.simulation.Event;
+import com.practice.raft.simulation.Event.ClientCommandEvent;
 import com.practice.raft.simulation.RaftSimulator;
 import java.util.ArrayList;
 import java.util.List;
@@ -26,7 +29,7 @@ public class Node {
 
     private List<Integer> votesReceived = new ArrayList<>();
 
-    private List<LogEntry> log;
+    private List<LogEntry> log = new ArrayList<>();
 
     private int commitIndex;
 
@@ -35,6 +38,10 @@ public class Node {
     private final DeterministicRNG rng;
 
     private final List<Integer> peers;
+
+    private int[] sentLength;
+
+    private int[] ackedLength;
 
     private boolean cancelElection = false;
 
@@ -54,6 +61,8 @@ public class Node {
 
         this.simulator = simulator;
         this.rng = rng;
+        this.sentLength = new int[this.peers.size()];
+        this.ackedLength = new int[this.peers.size()];
     }
 
     public void start() {
@@ -100,12 +109,49 @@ public class Node {
     }
 
     public void replicateLog(int leaderNodeId, int followerNodeId) {
+        int prefixLength = this.sentLength[followerNodeId];
+        long prefixTerm = prefixLength == 0 ? 0 : this.log.get(prefixLength - 1).term();
+
+        List<LogEntry> suffix = new ArrayList<>();
+
+        if (!this.log.isEmpty()) {
+            suffix = this.log.subList(prefixLength, this.log.size());
+        }
+
+        Message logRequestMsg = new LogRequest(
+            this.nodeId,
+            this.currentTerm,
+            prefixLength,
+            prefixTerm,
+            this.commitIndex,
+            suffix
+        );
+
         simulator.sendMessage(
             leaderNodeId + " Leader telling follower to replicate log. Follower " + followerNodeId,
             leaderNodeId,
             followerNodeId,
-            new LogRequest(this.nodeId, this.currentTerm, 0, 0, 0, new ArrayList<>())
+            logRequestMsg
         );
+    }
+
+    private void appendEntries(int leaderPrefixLen, int leaderCommitIndex, List<LogEntry> suffix) {
+        if (suffix.size() > 0 && this.log.size() > leaderPrefixLen) {
+            int index = Math.min(this.log.size(), leaderPrefixLen + suffix.size()) - 1;
+
+            if (this.log.get(index).term() != suffix.get(index - leaderPrefixLen).term()) {
+                //We need to truncate first.
+                this.log.subList(leaderPrefixLen, this.log.size()).clear();
+            }
+
+            if (leaderPrefixLen + suffix.size() > this.log.size()) {
+                this.log.addAll(suffix);
+            }
+
+            if (this.commitIndex < leaderCommitIndex) {
+                this.commitIndex = leaderCommitIndex;
+            }
+        }
     }
 
     public void reactOnMessage(int fromNodeId, Message msg) {
@@ -176,14 +222,132 @@ public class Node {
 
                 if (this.currentState == NodeState.LEADER) {
                     for (int peer : peers) {
+                        this.sentLength[peer] = this.log.size();
+                        this.ackedLength[peer] = 0;
                         replicateLog(this.nodeId, peer);
                     }
                 }
+
                 break;
             case LogRequest logRequest:
                 currentLeader = logRequest.leaderNodeId();
                 this.cancelElection = true;
-                logger.info("Follower {} saying my leader is {}", this.nodeId, currentLeader);
+                logger.info(
+                    "LogRequest message received at node {} from leader  {}. PrefixLength {} PrefixTerm {} CommitIndex {}",
+                    this.nodeId,
+                    currentLeader,
+                    logRequest.prefixLength(),
+                    logRequest.prefixTerm(),
+                    logRequest.commitLength()
+                );
+
+                if (this.currentTerm > logRequest.currentTerm()) {
+                    this.currentTerm = logRequest.currentTerm();
+                    this.votedFor = null;
+                    this.cancelElection = true;
+                }
+
+                if (
+                    this.currentTerm == logRequest.currentTerm() &&
+                    this.currentState != NodeState.FOLLOWER
+                ) {
+                    logger.info("Node {} changed state to FOLLOWER", this.nodeId);
+                    this.currentState = NodeState.FOLLOWER;
+                }
+
+                boolean isLogOK = false;
+
+                if (
+                    this.log.size() >= logRequest.prefixLength() &&
+                    (logRequest.prefixLength() == 0 ||
+                        this.log.get(logRequest.prefixLength()).term() == logRequest.prefixTerm())
+                ) {
+                    isLogOK = true;
+                }
+
+                int ackTillLength = 0;
+                boolean isLogRequestAccepted = false;
+                if (this.currentTerm == logRequest.currentTerm() && isLogOK) {
+                    ackTillLength = logRequest.prefixLength() + logRequest.suffix().size();
+                    isLogRequestAccepted = true;
+                    appendEntries(
+                        logRequest.prefixLength(),
+                        logRequest.commitLength(),
+                        logRequest.suffix()
+                    );
+                }
+
+                this.simulator.sendMessage(
+                    this.nodeId +
+                        " Send LogResponse message to leader " +
+                        logRequest.leaderNodeId(),
+                    this.nodeId,
+                    logRequest.leaderNodeId(),
+                    new LogResponse(
+                        this.nodeId,
+                        logRequest.leaderNodeId(),
+                        currentTerm,
+                        ackTillLength,
+                        isLogRequestAccepted
+                    )
+                );
+                break;
+            case LogResponse logResponse:
+                logger.info(
+                    "Leader {} received logResponse message. AckedTillLength {} LogRequestAccepted {}",
+                    this.nodeId,
+                    logResponse.ackTillLength(),
+                    logResponse.logRequestAccepted()
+                );
+
+                if (
+                    this.currentTerm == logResponse.currentTerm() &&
+                    this.currentState == NodeState.LEADER
+                ) {
+                    if (
+                        logResponse.logRequestAccepted() == true &&
+                        logResponse.ackTillLength() >=
+                            this.ackedLength[logResponse.fromFollowerId()]
+                    ) {
+                        this.sentLength[logResponse.fromFollowerId()] = logResponse.ackTillLength();
+                        this.ackedLength[logResponse.fromFollowerId()] =
+                            logResponse.ackTillLength();
+                    } else {
+                        this.sentLength[logResponse.fromFollowerId()] =
+                            this.sentLength[logResponse.fromFollowerId()] - 1;
+                        this.replicateLog(this.nodeId, logResponse.fromFollowerId());
+                    }
+                } else if (this.currentTerm < logResponse.currentTerm()) {
+                    this.currentTerm = logResponse.currentTerm();
+                    this.currentState = NodeState.FOLLOWER;
+                    this.votedFor = null;
+                    this.cancelElection = true;
+                }
+            default:
+                break;
+        }
+    }
+
+    public void reactOnEvent(Event injectedEvent) {
+        switch (injectedEvent) {
+            case ClientCommandEvent clientCommandEvent:
+                logger.info("Node {} received client command event {}", this.nodeId);
+                if (this.currentState == NodeState.LEADER) {
+                    this.log.add(
+                        new LogEntry(this.currentTerm, clientCommandEvent.command().getBytes())
+                    );
+                    for (int peer : peers) {
+                        //this.sentLength[peer] = this.log.size();
+                        //this.ackedLength[peer] = 0;
+                        replicateLog(this.nodeId, peer);
+                    }
+                } else {
+                    logger.info(
+                        "Node {} is not a leader. All commands should come to leader only.",
+                        this.nodeId
+                    );
+                }
+                break;
             default:
                 break;
         }

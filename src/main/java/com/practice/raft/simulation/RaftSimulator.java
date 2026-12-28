@@ -2,6 +2,8 @@ package com.practice.raft.simulation;
 
 import com.practice.raft.messages.Message;
 import com.practice.raft.models.Node;
+import com.practice.raft.simulation.Event.ClientCommandEvent;
+import com.practice.raft.simulation.Event.InternalEvent;
 import java.util.List;
 import java.util.PriorityQueue;
 import org.slf4j.Logger;
@@ -36,7 +38,7 @@ public class RaftSimulator {
     public void scheduleAfter(String eventName, long deliverAt, Runnable action) {
         long at = nowMillis + deliverAt;
         logger.info("{} event scheduled at {}", eventName, at);
-        this.priorityQueue.offer(new Event(eventName, ++eventCount, at, action));
+        this.priorityQueue.offer(new InternalEvent(eventName, ++eventCount, at, action));
     }
 
     public void runUntil(long endMillis) {
@@ -46,11 +48,18 @@ public class RaftSimulator {
 
             nowMillis = next.deliverAt();
             next = this.priorityQueue.poll();
-            next.action().run();
+            if (next instanceof InternalEvent) next.action().run();
+            else if (next instanceof ClientCommandEvent) {
+                nodes.get(((ClientCommandEvent) next).toNodeId()).reactOnEvent(next);
+            }
         }
     }
 
-    public void cancelEvent(Event tobeCancelledEvent) {
+    public void injectEvent(Event injectedEvent) {
+        this.priorityQueue.offer(injectedEvent);
+    }
+
+    public void cancelEvent(InternalEvent tobeCancelledEvent) {
         String eventName = tobeCancelledEvent.eventname();
         logger.info("Cancelling Event : {}", eventName);
         boolean removed = this.priorityQueue.remove(tobeCancelledEvent);

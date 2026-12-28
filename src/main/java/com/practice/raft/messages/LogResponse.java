@@ -4,7 +4,7 @@ public record LogResponse(
     int fromFollowerId,
     int leaderNodeId,
     long currentTerm,
-    int ack,
+    int ackTillLength,
     boolean logRequestAccepted
 ) implements Message {
     public int fromFollowerId() {
@@ -19,8 +19,8 @@ public record LogResponse(
         return currentTerm;
     }
 
-    public int ack() {
-        return ack;
+    public int ackTillLength() {
+        return ackTillLength;
     }
 
     public boolean logRequestAccepted() {
