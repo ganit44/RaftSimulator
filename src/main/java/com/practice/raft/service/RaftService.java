@@ -2,7 +2,6 @@ package com.practice.raft.service;
 
 import com.practice.raft.models.Node;
 import com.practice.raft.rng.DeterministicRNG;
-import com.practice.raft.simulation.Event;
 import com.practice.raft.simulation.Event.ClientCommandEvent;
 import com.practice.raft.simulation.RaftSimulator;
 import java.util.ArrayList;
@@ -25,34 +24,27 @@ public class RaftService {
     }
 
     public void runTask() {
-        int i = 0,
-            totalNodes = 5;
+        int totalNodes = 5;
         List<Node> nodes = new ArrayList<>();
 
         List<Integer> allNodeIDs = IntStream.range(0, totalNodes).boxed().toList();
 
-        for (i = 0; i < totalNodes; i++) {
-            Node node = new Node(i, allNodeIDs, simulator, rng);
-            nodes.add(node);
-        }
+        IntStream.range(0, totalNodes)
+            .boxed()
+            .forEach(i -> nodes.add(new Node(i, allNodeIDs, simulator, rng)));
 
         simulator.setNodes(nodes);
 
-        List<Event> scenario = List.of(
+        List.of(
             new ClientCommandEvent(1000L, 1, "set x=5"),
             new ClientCommandEvent(1001L, 4, "set x=5")
-        );
+        ).forEach(simulator::injectEvent);
 
-        for (Event oneScenario : scenario) {
-            simulator.injectEvent(oneScenario);
-        }
-
-        for (Node node : nodes) {
-            node.start();
-        }
+        nodes.forEach(node -> node.start());
+        //nodes.forEach(Node::start);
 
         simulator.runUntil(10000);
 
-        System.out.println("Service triggered on startup");
+        System.out.println("Raft simulation completed.");
     }
 }

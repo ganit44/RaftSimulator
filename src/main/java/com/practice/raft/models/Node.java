@@ -109,6 +109,16 @@ public class Node {
     }
 
     public void replicateLog(int leaderNodeId, int followerNodeId) {
+        //Its purpose is to send any new log entries from
+        //the leader to the follower node with ID followerId. It first sets the variable suffix to the suffix of the log
+        //starting with index sentLength[followerId], if it exists. That is, if sentLength[followerId] is the number of
+        //log entries already sent to followerId, then suffix contains the remaining entries that have not yet been
+        //sent. If sentLength[followerId] = log.length, the variable suffix is set to the empty array.
+        //ReplicateLog then sends a LogRequest message to followerId containing suffix as well as several
+        //other values: the ID of the leader; its current term; the length of the log prefix that precedes suffix; the
+        //term of the last log entry preceding suffix; and commitLength, which is the number of log entries that
+        //have been committed, as counted from the start of the log.
+
         int prefixLength = this.sentLength[followerNodeId];
         long prefixTerm = prefixLength == 0 ? 0 : this.log.get(prefixLength - 1).term();
 
@@ -136,6 +146,25 @@ public class Node {
     }
 
     private void appendEntries(int leaderPrefixLen, int leaderCommitIndex, List<LogEntry> suffix) {
+        //AppendEntries function, which a follower calls to extend its log with entries
+        //received from the leader. prefixLen is the number of log entries that precede the new suffix.
+        //If the follower’s log already contains entries at log[prefixLen] and beyond, we need to check whether they match
+        //the log entries in suffix. We pick the last log index we can compare between leader and follower (either
+        //the last entry in the follower’s log or the last entry in suffix, whichever comes first) and compare the terms
+        //at that log index.
+
+        //If they are inconsistent we have to truncate the log, keeping only the first prefixLen
+        //entries and discarding the rest. Such inconsistency could happen if the existing log entries came from a
+        //previous leader, which has now been superseded by a new leader.
+
+        //Next, any new entries that are not already present in the follower’s log are appended to the log. This
+        //operation is idempotent in case the LogRequest message is duplicated.
+
+        //Finally, the follower checks whether the integer leaderCommit in the LogRequest message is greater
+        //than its local variable commitLength. If so, this means that new records are ready to be committed and
+        //delivered to the application. The follower moves its commitLength forward and performs the total order
+        //broadcast delivery of the messages in the appropriate log entries.
+
         if (suffix.size() > 0 && this.log.size() > leaderPrefixLen) {
             int index = Math.min(this.log.size(), leaderPrefixLen + suffix.size()) - 1;
 
@@ -157,6 +186,10 @@ public class Node {
     public void reactOnMessage(int fromNodeId, Message msg) {
         switch (msg) {
             case VoteRequest vRequest:
+                //vRequest is received from candidate. Current processing node may be any node (can be old term leader also.)
+                //If current's node term is less than candidate's term, then clear votedFor variable.
+                //If the candidate’s term is greater than the recipient’s current term, the recipient becomes a follower in that
+                //term (even if it was a leader in a previous term).
                 if (this.currentTerm < vRequest.currentTerm()) {
                     this.currentTerm = vRequest.currentTerm();
                     this.currentState = NodeState.FOLLOWER;
@@ -173,12 +206,29 @@ public class Node {
 
                 boolean logOK = false;
 
+                //It then checks whether the candidate’s log is at least as up-to-date as its own log;
+                // this prevents a candidate with an outdated log from becoming leader, which
+                //could lead to the loss of committed log entries. The candidate’s log is acceptable if the term of its last
+                //log entry is higher than the term of the last log entry on the node that received the VoteRequest message.
+
+                //Moreover, the log is also acceptable if the terms are the same and the candidate’s log contains at least
+                //as many entries as the recipient’s log.
+                //
+
+                //term@index
+                //Exact tie (equal length, same last term): Candidate has [1@1, 2@2] and voter has [1@1, 2@2]. Both last terms are 2, 2 >= 2 holds → acceptable.
+                //Candidate strictly ahead in length (same last term): Candidate has [1@1, 2@2, 2@3] and voter has [1@1, 2@2]. Both last terms are 2, 3 >= 2 holds → acceptable.
+                //Candidate behind in length (same last term) — rejected: Candidate has [1@1, 2@2] and voter has [1@1, 2@2, 2@3]. Both last terms are 2, 2 >= 3 is false → vote denied.
                 if (
                     lastTerm < vRequest.lastTerm() ||
                     (lastTerm == vRequest.lastTerm() && logSize <= vRequest.logLenth())
                 ) logOK = true;
 
-                if (logOK) {
+                if (
+                    this.currentTerm == vRequest.currentTerm() &&
+                    logOK &&
+                    (this.votedFor == null || this.votedFor == fromNodeId)
+                ) {
                     this.votedFor = fromNodeId;
                     simulator.sendMessage(
                         this.nodeId + "Voted for leader" + fromNodeId,
@@ -202,6 +252,7 @@ public class Node {
                     this.nodeId,
                     vResponse.fromNodeId()
                 );
+
                 if (
                     this.currentState == NodeState.CANDIDATE &&
                     this.currentTerm == vResponse.currentTerm() &&
@@ -209,17 +260,24 @@ public class Node {
                 ) {
                     this.votesReceived.add(vResponse.fromNodeId());
 
+                    /*For now, we are treating as leader if candidate has got all the votes. */
                     if (this.votesReceived.containsAll(this.peers)) {
+                        this.currentLeader = this.nodeId;
                         this.currentState = NodeState.LEADER;
                         logger.info("NODE {} DECLARING ITSELF AS LEADER", this.nodeId);
                     }
                 }
 
+                //If the term in the response is higher than the candidate’s term, the candidate cancels the election and transitions back
+                //into the follower state.
                 if (this.currentTerm < vResponse.currentTerm()) {
                     this.currentState = NodeState.FOLLOWER;
                     this.votedFor = null;
                 }
 
+                //As its first action as a leader, it updates the sentLength and ackedLength variables (explained below), and then calls
+                //the ReplicateLog function (defined on Slide 116) for each follower. This has the effect of sending a
+                //message to each follower, informing them about the new leader.
                 if (this.currentState == NodeState.LEADER) {
                     for (int peer : peers) {
                         this.sentLength[peer] = this.log.size();
@@ -241,6 +299,11 @@ public class Node {
                     logRequest.commitLength()
                 );
 
+                //When a follower receives a LogRequest message from the leader it processes the message.
+                // First, if the message is for a later term than the follower has previously seen, it updates its
+                //current term and accepts the sender of the message as leader. The recipient of the message may also be
+                //a candidate in the same term; if so, it also becomes a follower and recognises the sender as leader.
+
                 if (this.currentTerm > logRequest.currentTerm()) {
                     this.currentTerm = logRequest.currentTerm();
                     this.votedFor = null;
@@ -257,6 +320,13 @@ public class Node {
 
                 boolean isLogOK = false;
 
+                //Next, the follower checks if its log is consistent with that of the leader. prefixLen is the number of
+                //log entries that precede the new suffix contained in the LogRequest message. The follower requires that
+                //its log is at least as long as prefixLen (i.e. it is not missing any entries), and that the term of the last log
+                //entry in the prefixLen prefix of the follower’s log is the same as the term of the same log entry on the
+                //leader. Raft ensures that if two nodes have the same term number at the same index of the log, then
+                //their logs are identical up to and including that index. Therefore, if the logOk variable is set to true, that
+                //means the follower’s first prefixLen log entries are identical to the corresponding log prefix on the leader.
                 if (
                     this.log.size() >= logRequest.prefixLength() &&
                     (logRequest.prefixLength() == 0 ||
@@ -265,6 +335,8 @@ public class Node {
                     isLogOK = true;
                 }
 
+                //If the LogRequest message is for the expected term and if logOk, then the follower accepts the message
+                // and calls the AppendEntries function to add suffix to its own log.
                 int ackTillLength = 0;
                 boolean isLogRequestAccepted = false;
                 if (this.currentTerm == logRequest.currentTerm() && isLogOK) {
@@ -276,6 +348,11 @@ public class Node {
                         logRequest.suffix()
                     );
                 }
+
+                //It then replies to the leader with a LogResponse message containing the follower’s ID, the current term, an
+                //acknowledgement of the number of log entries received, and the value true indicating that the LogRequest
+                //was successful. If the message is from an outdated term or logOk is false, the follower replies with a
+                //LogResponse containing false to indicate an error.
 
                 this.simulator.sendMessage(
                     this.nodeId +
@@ -300,10 +377,16 @@ public class Node {
                     logResponse.logRequestAccepted()
                 );
 
+                //A leader receiving a LogResponse message first checks the term in the message: if the sender’s term
+                //is later than the recipient’s term, that means a new leader election has been started, and so this node
+                //transitions from leader to follower. Messages with an outdated term are ignored. For messages with the
+                //correct term, we check the success boolean field to see whether the follower accepted the log entries.
                 if (
                     this.currentTerm == logResponse.currentTerm() &&
                     this.currentState == NodeState.LEADER
                 ) {
+                    //If success = true, the leader updates sentLength and ackedLength to reflect the number of log entries
+                    //acknowledged by the follower, and then calls the CommitLogEntries function
                     if (
                         logResponse.logRequestAccepted() == true &&
                         logResponse.ackTillLength() >=
@@ -313,6 +396,12 @@ public class Node {
                         this.ackedLength[logResponse.fromFollowerId()] =
                             logResponse.ackTillLength();
                     } else {
+                        //If success = false, we know that the follower did not accept the log entries because its logOk variable was false. In
+                        //this case, the leader decrements the sentLength value for this follower, and calls ReplicateLog to retry
+                        //sending the LogRequest message starting with an earlier log entry. This may happen multiple times, but
+                        //eventually the leader will send the follower an array of entries that cleanly extends the follower’s existing
+                        //log, at which point the follower will accept the LogRequest.
+
                         this.sentLength[logResponse.fromFollowerId()] =
                             this.sentLength[logResponse.fromFollowerId()] - 1;
                         this.replicateLog(this.nodeId, logResponse.fromFollowerId());
@@ -331,17 +420,20 @@ public class Node {
     public void reactOnEvent(Event injectedEvent) {
         switch (injectedEvent) {
             case ClientCommandEvent clientCommandEvent:
+                //A new entry is added to the log when the application wishes to broadcast a
+                //message through total order broadcast. A leader can simply go ahead and append a new entry to its log,
+                //while any other node needs to ask the leader to do this on its behalf, via a FIFO link (to ensure FIFO-
+                //total order broadcast). The leader then updates its own entry in ackedLength to log.length, indicating
+                //that it has acknowledged its own addition to the log, and calls ReplicateLog for each other node.
+
                 logger.info("Node {} received client command event {}", this.nodeId);
                 if (this.currentState == NodeState.LEADER) {
                     this.log.add(
                         new LogEntry(this.currentTerm, clientCommandEvent.command().getBytes())
                     );
-                    for (int peer : peers) {
-                        //this.sentLength[peer] = this.log.size();
-                        //this.ackedLength[peer] = 0;
-                        replicateLog(this.nodeId, peer);
-                    }
+                    peers.forEach(peer -> replicateLog(this.nodeId, peer));
                 } else {
+                    //Currently FIFO channel to forward messages to leader is not implemented.
                     logger.info(
                         "Node {} is not a leader. All commands should come to leader only.",
                         this.nodeId
