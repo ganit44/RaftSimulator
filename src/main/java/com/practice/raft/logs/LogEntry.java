@@ -8,12 +8,4 @@ public record LogEntry(long term, byte[] data) {
     public LogEntry(long term) {
         this(term, new byte[0]);
     }
-
-    public long term() {
-        return term;
-    }
-
-    public byte[] data() {
-        return data;
-    }
 }

@@ -43,13 +43,5 @@ public interface Event extends Comparable<Event> {
                 System.out.println();
             };
         }
-
-        public int toNodeId() {
-            return toNodeId;
-        }
-
-        public String command() {
-            return command;
-        }
     }
 }

@@ -8,20 +8,4 @@ public record VoteResponse(
     int toNodeId,
     long currentTerm,
     boolean leaderAccepted
-) implements Message {
-    public int fromNodeId() {
-        return fromNodeId;
-    }
-
-    public int toNodeId() {
-        return toNodeId;
-    }
-
-    public long currentTerm() {
-        return currentTerm;
-    }
-
-    public boolean leaderAccepted() {
-        return leaderAccepted;
-    }
-}
+) implements Message {}
